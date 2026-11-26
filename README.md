@@ -100,6 +100,7 @@ func main() {
 
 #### Placholders
 Placeholders are delimited with `{` and `}`, nesting of placeholders is not possible.
+For nested input, the outer placeholder is ignored; simple inner placeholders can still be replaced.
 Placeholders can be changed using `ChangeOpenCloseDelimiter()`.
 
 #### Styling

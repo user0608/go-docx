@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log"
 	"strings"
+	"unicode/utf8"
 )
 
 var (
@@ -67,33 +68,44 @@ func (p Placeholder) Valid() bool {
 func ParsePlaceholders(runs DocumentRuns, docBytes []byte) (placeholders []*Placeholder, err error) {
 	// Use stack to trace the delimiter pair
 	stack := []*PlaceholderFragment{}
+	// Nested outer placeholders are unsupported; only emit simple inner ones.
+	nested := make(map[*PlaceholderFragment]bool)
 	for _, run := range runs.WithText() {
 		hasDelimiter := false
-		runRune := []rune(run.GetText(docBytes))
-		for i := 0; i < len(runRune); i++ {
+		runText := run.GetText(docBytes)
+		// Fragment positions index the XML bytes, not Unicode code points.
+		for byteOffset, char := range runText {
 			// There is an open delimiter in the run, thus create a partial placeholder fragment
-			if runRune[i] == OpenDelimiter {
+			if char == OpenDelimiter {
 				hasDelimiter = true
-				stack = append(stack, NewPlaceholderFragment(Position{int64(i), -1}, run))
+				if len(stack) > 0 {
+					nested[stack[len(stack)-1]] = true
+				}
+				stack = append(stack, NewPlaceholderFragment(Position{int64(byteOffset), -1}, run))
 				continue
 			}
 
-			if runRune[i] == CloseDelimiter {
+			if char == CloseDelimiter {
 				// There is a close delimiter in the run, 3 scenarios may happen:
 				// 1) The stack is empty, no open delimiter can match this close delimiter,
 				//    this must be a corrupted placeholder, we log the error and skip
 				if len(stack) == 0 {
 					log.Printf(
 						"detected unmatched close delimiter in run %d \"%s\", index %d, skipping \n",
-						run.ID, run.GetText(docBytes), i,
+						run.ID, runText, byteOffset,
 					)
 					continue
 				}
 
 				// 2) The stack is not empty,
 				hasDelimiter = true
+				end := int64(byteOffset + utf8.RuneLen(char))
 				fragment := stack[len(stack)-1]
 				stack = stack[:len(stack)-1]
+				if nested[fragment] {
+					delete(nested, fragment)
+					continue
+				}
 				if run == fragment.Run {
 					// a) The close delimiter is in the same run as the open delimiter, then we take
 					//    the partial fragment from the top of the stack, and complete its end position, to make a
@@ -101,7 +113,7 @@ func ParsePlaceholders(runs DocumentRuns, docBytes []byte) (placeholders []*Plac
 					// e.g., run like:
 					//   foo{bar}baz
 					//   foo{bar}baz{qux}bbb
-					fragment.Position.End = int64(i) + 1
+					fragment.Position.End = end
 					placeholders = append(placeholders, &Placeholder{Fragments: []*PlaceholderFragment{fragment}})
 				} else {
 					// b) There are some span runs between the run of open and close delimiter, then we first
@@ -113,7 +125,7 @@ func ParsePlaceholders(runs DocumentRuns, docBytes []byte) (placeholders []*Plac
 					//   foo{bar|}baz		   => {bar}
 					//   foo{bar|abc|}baz      => {barabc}
 					//   foo{bar|abc|def|}baz  => {barabcdef}
-					//   foo{bar|{bc|d}ef|}baz => {bar{bcd}ef} {bcd}
+					// Nested outer placeholders are skipped before reaching this branch.
 					fragment.Position.End = int64(len(fragment.Run.GetText(docBytes)))
 					fragments := []*PlaceholderFragment{fragment}
 					for _, srun := range fragment.SpanRun {
@@ -122,7 +134,7 @@ func ParsePlaceholders(runs DocumentRuns, docBytes []byte) (placeholders []*Plac
 							NewPlaceholderFragment(Position{0, int64(len(srun.GetText(docBytes)))}, srun),
 						)
 					}
-					fragments = append(fragments, NewPlaceholderFragment(Position{0, int64(i) + 1}, run))
+					fragments = append(fragments, NewPlaceholderFragment(Position{0, end}, run))
 					placeholders = append(placeholders, &Placeholder{Fragments: fragments})
 				}
 				continue
@@ -171,9 +183,9 @@ func IsDelimitedPlaceholder(s string) bool {
 	if len(s) < 1 {
 		return false
 	}
-	first := s[0]
-	last := s[len(s)-1]
-	if rune(first) == OpenDelimiter && rune(last) == CloseDelimiter {
+	first, _ := utf8.DecodeRuneInString(s)
+	last, _ := utf8.DecodeLastRuneInString(s)
+	if first == OpenDelimiter && last == CloseDelimiter {
 		return true
 	}
 	return false

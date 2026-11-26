@@ -27,7 +27,7 @@ var (
 	// FooterPathRegex matches all footer files inside the docx-archive.
 	FooterPathRegex = regexp.MustCompile(`word/footer[0-9]*.xml`)
 	// MediaPathRegex matches all media files inside the docx-archive.
-	MediaPathRegex = regexp.MustCompile(`word/media/*`)
+	MediaPathRegex = regexp.MustCompile(`^word/media/`)
 )
 
 // Document exposes the main API of the library.  It represents the actual docx document which is going to be modified.
@@ -114,6 +114,9 @@ func newDocument(zipFile *zip.Reader, path string, docxFile *os.File) (*Document
 
 	// parse all files
 	for name, data := range doc.files {
+		if MediaPathRegex.MatchString(name) {
+			continue
+		}
 
 		// find all runs
 		doc.runParsers[name] = NewRunParser(data)
@@ -136,7 +139,7 @@ func newDocument(zipFile *zip.Reader, path string, docxFile *os.File) (*Document
 
 // ReplaceAll will iterate over all files and perform the replacement according to the PlaceholderMap.
 func (d *Document) ReplaceAll(placeholderMap PlaceholderMap) error {
-	for name := range d.files {
+	for name := range d.runParsers {
 		changedBytes, err := d.replace(placeholderMap, name)
 		if err != nil {
 			return err
@@ -152,7 +155,7 @@ func (d *Document) ReplaceAll(placeholderMap PlaceholderMap) error {
 
 // Replace will attempt to replace the given key with the value in every file.
 func (d *Document) Replace(key, value string) error {
-	for name := range d.files {
+	for name := range d.runParsers {
 		changedBytes, err := d.replace(PlaceholderMap{key: value}, name)
 		if err != nil {
 			return err
@@ -169,7 +172,7 @@ func (d *Document) Replace(key, value string) error {
 func (d *Document) GetPlaceHoldersList() ([]string, error) {
 	var placeholdersTextList []string
 
-	for file := range d.files {
+	for file := range d.runParsers {
 		if _, ok := d.runParsers[file]; !ok {
 			return nil, fmt.Errorf("no parser for file %s", file)
 		}
@@ -192,6 +195,7 @@ func (d *Document) replace(placeholderMap PlaceholderMap, file string) ([]byte, 
 	placeholderCount := d.countPlaceholders(file, placeholderMap)
 	placeholders := d.filePlaceholders[file]
 	replacer := d.fileReplacers[file]
+	previousReplaceCount := replacer.ReplaceCount
 
 	for key, value := range placeholderMap {
 		err := replacer.Replace(key, fmt.Sprint(value))
@@ -205,8 +209,9 @@ func (d *Document) replace(placeholderMap PlaceholderMap, file string) ([]byte, 
 	}
 
 	// ensure that all placeholders have been replaced
-	if placeholderCount != replacer.ReplaceCount {
-		return nil, fmt.Errorf("not all placeholders were replaced, want=%d, have=%d", placeholderCount, replacer.ReplaceCount)
+	replacedCount := replacer.ReplaceCount - previousReplaceCount
+	if placeholderCount != replacedCount {
+		return nil, fmt.Errorf("not all placeholders were replaced, want=%d, have=%d", placeholderCount, replacedCount)
 	}
 
 	d.fileReplacers[file] = replacer
