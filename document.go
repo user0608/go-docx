@@ -62,12 +62,22 @@ func Open(path string) (*Document, error) {
 		return nil, fmt.Errorf("unable to open .docx docxFile: %s", err)
 	}
 
-	rc, err := zip.OpenReader(path)
+	info, err := fh.Stat()
 	if err != nil {
-		return nil, fmt.Errorf("unable to open zip reader: %s", err)
+		fh.Close()
+		return nil, fmt.Errorf("unable to stat .docx file: %w", err)
+	}
+	rc, err := zip.NewReader(fh, info.Size())
+	if err != nil {
+		fh.Close()
+		return nil, fmt.Errorf("unable to open zip reader: %w", err)
 	}
 
-	return newDocument(&rc.Reader, path, fh)
+	doc, err := newDocument(rc, path, fh)
+	if err != nil {
+		fh.Close()
+	}
+	return doc, err
 }
 
 // OpenBytes allows to create a Document from a byte slice.
@@ -100,11 +110,8 @@ func newDocument(zipFile *zip.Reader, path string, docxFile *os.File) (*Document
 		fileReplacers:    make(map[string]*Replacer),
 	}
 
-	ResetRunIdCounter()
-	ResetFragmentIdCounter()
-
 	if err := doc.parseArchive(); err != nil {
-		return nil, fmt.Errorf("error parsing document: %s", err)
+		return nil, fmt.Errorf("error parsing document: %w", err)
 	}
 
 	// a valid docx document should really contain a document.xml :)
@@ -239,15 +246,15 @@ func (d *Document) Placeholders() (placeholders []*Placeholder) {
 // countPlaceholders will return the total count of placeholders from the placeholderMap in the given data.
 // Reoccurring placeholders are also counted multiple times.
 func (d *Document) countPlaceholders(file string, placeholderMap PlaceholderMap) int {
-	data := d.GetFile(file)
-	plaintext := d.stripXmlTags(string(data))
-	var placeholderCount int
+	replacer := d.fileReplacers[file]
+	keys := make(map[string]bool, len(placeholderMap))
 	for key := range placeholderMap {
-		placeholder := AddPlaceholderDelimiter(key)
-
-		count := strings.Count(plaintext, placeholder)
-		if count > 0 {
-			placeholderCount += count
+		keys[AddPlaceholderDelimiter(key)] = true
+	}
+	var placeholderCount int
+	for _, placeholder := range replacer.placeholders {
+		if keys[html.UnescapeString(placeholder.Text(replacer.document))] {
+			placeholderCount++
 		}
 	}
 	return placeholderCount
@@ -306,33 +313,41 @@ func (d *Document) SetFile(fileName string, fileBytes []byte) error {
 //   - word/footer*.xml
 //   - word/media/*
 func (d *Document) parseArchive() error {
-	readZipFile := func(file *zip.File) []byte {
+	readZipFile := func(file *zip.File) ([]byte, error) {
 		readCloser, err := file.Open()
 		if err != nil {
-			return nil
+			return nil, err
 		}
 		defer readCloser.Close()
 		fileBytes, err := ioutil.ReadAll(readCloser)
 		if err != nil {
-			return nil
+			return nil, err
 		}
-		return fileBytes
+		return fileBytes, nil
 	}
 
 	for _, file := range d.zipFile.File {
+		if file.Name != DocumentXml && !HeaderPathRegex.MatchString(file.Name) &&
+			!FooterPathRegex.MatchString(file.Name) && !MediaPathRegex.MatchString(file.Name) {
+			continue
+		}
+		data, err := readZipFile(file)
+		if err != nil {
+			return fmt.Errorf("unable to read %s: %w", file.Name, err)
+		}
 		if file.Name == DocumentXml {
-			d.files[DocumentXml] = readZipFile(file)
+			d.files[DocumentXml] = data
 		}
 		if HeaderPathRegex.MatchString(file.Name) {
-			d.files[file.Name] = readZipFile(file)
+			d.files[file.Name] = data
 			d.headerFiles = append(d.headerFiles, file.Name)
 		}
 		if FooterPathRegex.MatchString(file.Name) {
-			d.files[file.Name] = readZipFile(file)
+			d.files[file.Name] = data
 			d.footerFiles = append(d.footerFiles, file.Name)
 		}
 		if MediaPathRegex.MatchString(file.Name) {
-			d.files[file.Name] = readZipFile(file)
+			d.files[file.Name] = data
 			d.mediaFiles = append(d.mediaFiles, file.Name)
 		}
 	}
@@ -356,17 +371,25 @@ func (d *Document) WriteToFile(file string) error {
 	if err != nil {
 		return err
 	}
-	defer target.Close()
-
-	return d.Write(target)
+	writeErr := d.Write(target)
+	closeErr := target.Close()
+	if writeErr != nil {
+		return writeErr
+	}
+	return closeErr
 }
 
 // Write is responsible for assembling a new .docx docxFile using the modified data as well as all remaining files.
 // Docx files are basically zip archives with many XMLs included.
 // Files which cannot be modified through this lib will just be read from the original docx and copied into the writer.
-func (d *Document) Write(writer io.Writer) error {
+func (d *Document) Write(writer io.Writer) (err error) {
 	zipWriter := zip.NewWriter(writer)
-	defer zipWriter.Close()
+	defer func() {
+		closeErr := zipWriter.Close()
+		if err == nil {
+			err = closeErr
+		}
+	}()
 
 	// writeModifiedFile will check if the given zipFile is a file which was modified and writes it.
 	// If the file is not one of the modified files, false is returned.
@@ -402,13 +425,13 @@ func (d *Document) Write(writer io.Writer) error {
 		if err != nil {
 			return fmt.Errorf("unable to open %s: %s", zipFile.Name, err)
 		}
-		_, err = fw.Write(readBytes(readCloser))
-		if err != nil {
-			return fmt.Errorf("unable to writeFile zipFile %s: %s", zipFile.Name, err)
+		_, copyErr := io.Copy(fw, readCloser)
+		closeErr := readCloser.Close()
+		if copyErr != nil {
+			return fmt.Errorf("unable to copy %s: %w", zipFile.Name, copyErr)
 		}
-		err = readCloser.Close()
-		if err != nil {
-			return fmt.Errorf("unable to close reader for %s: %s", zipFile.Name, err)
+		if closeErr != nil {
+			return fmt.Errorf("unable to close reader for %s: %w", zipFile.Name, closeErr)
 		}
 	}
 	return nil

@@ -63,7 +63,10 @@ func (parser *RunParser) Execute() error {
 		return err
 	}
 
-	return ValidatePositions(parser.doc, parser.runs)
+	if err := ValidatePositions(parser.doc, parser.runs); err != nil {
+		return err
+	}
+	return ValidatePositions(parser.doc, parser.runs.WithText())
 }
 
 // Runs returns the all runs found by the parser.
@@ -108,7 +111,7 @@ func (parser *RunParser) findRuns() error {
 
 	for {
 		tok, err := decoder.Token()
-		if tok == nil || err == io.EOF {
+		if err == io.EOF {
 			break
 		}
 		if err != nil {
@@ -184,6 +187,7 @@ func (parser *RunParser) findTextRuns() error {
 	// use a custom reader which saves the current byte position
 	docReader := NewReader(string(parser.doc))
 	decoder := xml.NewDecoder(docReader)
+	currentTexts := make(map[*Run]*Run)
 
 	// based on the current position, find out in which run we're at
 	inRun := func(pos int64) *Run {
@@ -197,7 +201,7 @@ func (parser *RunParser) findTextRuns() error {
 
 	for {
 		tok, err := decoder.Token()
-		if tok == nil || err == io.EOF {
+		if err == io.EOF {
 			break
 		}
 		if err != nil {
@@ -217,6 +221,13 @@ func (parser *RunParser) findTextRuns() error {
 				if currentRun == nil {
 					return fmt.Errorf("unable to find currentRun for text start-element")
 				}
+				physicalRun := currentRun
+				if currentRun.HasText {
+					currentRun = NewEmptyRun()
+					currentRun.TagPair = physicalRun.TagPair
+					physicalRun.textRuns = append(physicalRun.textRuns, currentRun)
+				}
+				currentTexts[physicalRun] = currentRun
 				currentRun.HasText = true
 				currentRun.Text.OpenTag = Position{
 					Start: tagStartPos,
@@ -232,7 +243,7 @@ func (parser *RunParser) findTextRuns() error {
 				// tagStartPos points to '<' of the tag. -1 is required since Pos() points after the '>'
 				tagStartPos := parser.findOpenBracketPos(tagEndPos - 1)
 
-				currentRun := inRun(docReader.Pos())
+				currentRun := currentTexts[inRun(docReader.Pos())]
 				if currentRun == nil {
 					return fmt.Errorf("unable to find currentRun for text end-element")
 				}

@@ -1,9 +1,13 @@
 package docx
 
-import "fmt"
+import (
+	"fmt"
+	"sort"
+	"sync/atomic"
+)
 
 var (
-	runId = 0 // global Run ID counter. Incremented by NewRun()
+	runId int64 // global Run ID counter. Incremented by NewRunID()
 )
 
 // TagPair describes an opening and closing tag position.
@@ -20,6 +24,8 @@ type Run struct {
 	ID      int
 	Text    TagPair // Text is the <w:t> tag pair which is always within a run and cannot be standalone.
 	HasText bool
+	// Additional text elements within the same physical w:r.
+	textRuns []*Run
 }
 
 // NewEmptyRun returns a new, empty run which has only an ID set.
@@ -70,14 +76,26 @@ func (r *Run) String(bytes []byte) string {
 // It also implements Push() and Pop() which allows it to be used as LIFO stack.
 type DocumentRuns []*Run
 
-// WithText returns all runs with the HasText flag set
+// WithText returns text-bearing runs in document order. Each additional w:t
+// within a physical run is represented separately, with its own text offsets.
 func (dr DocumentRuns) WithText() DocumentRuns {
 	var r DocumentRuns
-	for _, run := range dr {
-		if run.HasText {
+	seen := make(map[*Run]bool)
+	add := func(run *Run) {
+		if !seen[run] {
+			seen[run] = true
 			r = append(r, run)
 		}
 	}
+	for _, run := range dr {
+		if run.HasText {
+			add(run)
+			for _, textRun := range run.textRuns {
+				add(textRun)
+			}
+		}
+	}
+	sort.SliceStable(r, func(i, j int) bool { return r[i].Text.OpenTag.Start < r[j].Text.OpenTag.Start })
 	return r
 }
 
@@ -95,11 +113,10 @@ func (dr *DocumentRuns) Pop() *Run {
 
 // NewRunID returns the next Fragment.ID
 func NewRunID() int {
-	runId += 1
-	return runId
+	return int(atomic.AddInt64(&runId, 1))
 }
 
 // ResetRunIdCounter will reset the runId counter to 0
 func ResetRunIdCounter() {
-	runId = 0
+	atomic.StoreInt64(&runId, 0)
 }

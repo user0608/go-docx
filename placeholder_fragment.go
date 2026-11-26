@@ -1,9 +1,12 @@
 package docx
 
-import "fmt"
+import (
+	"fmt"
+	"sync/atomic"
+)
 
 var (
-	fragmentId = 0 // global fragment id counter, incremented on NewPlaceholderFragment
+	fragmentId int64 // global fragment id counter, incremented on NewPlaceholderFragment
 )
 
 // PlaceholderFragment is a part of a placeholder within the document.xml
@@ -114,11 +117,10 @@ func (p PlaceholderFragment) Valid() bool {
 
 // NewFragmentID returns the next Fragment.ID
 func NewFragmentID() int {
-	fragmentId += 1
-	return fragmentId
+	return int(atomic.AddInt64(&fragmentId, 1))
 }
 
 // ResetFragmentIdCounter will reset the fragmentId counter to 0
 func ResetFragmentIdCounter() {
-	fragmentId = 0
+	atomic.StoreInt64(&fragmentId, 0)
 }

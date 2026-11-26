@@ -51,7 +51,7 @@ func (r *Replacer) Replace(placeholderKey string, value string) error {
 	for i := 0; i < len(r.placeholders); i++ {
 		placeholder := r.placeholders[i]
 
-		if placeholder.Text(r.document) == placeholderKey {
+		if html.UnescapeString(placeholder.Text(r.document)) == placeholderKey {
 			found = true
 
 			// ensure html escaping of special chars
@@ -133,44 +133,19 @@ func (r *Replacer) shiftFollowingFragments(fromFragment *PlaceholderFragment, de
 		fragment.Position.End += deltaLength
 	}
 
-	// find all fragments which do not share a run with fromFragment
-	followingFragments := r.fragmentsFromPosition(fromFragment.Run.Text.OpenTag.End)
-
-	// remove fragments which have been adjusted already above
-	for i, fragment := range followingFragments {
-		alreadyHandled := func(fragment *PlaceholderFragment) bool {
-			for _, runFragment := range sharedRunFragments {
-				if fragment == runFragment {
-					return true
-				}
-			}
-			return false
-		}
-		if alreadyHandled(fragment) {
-			followingFragments = append(followingFragments[:i], followingFragments[i+1:]...)
-		}
-	}
-
-	// we need to keep track of which runs were already modified.
-	// This is important since there may be following fragments which share a run
-	var modifiedRuns []*Run
-	isAlreadyModified := func(r *Run) bool {
-		for _, run := range modifiedRuns {
-			if run == r {
-				return true
-			}
-		}
-		return false
-	}
-
-	// shift all fragments which follow 'fromFragment' and are in a different Run
-	for _, frag := range followingFragments {
-		if isAlreadyModified(frag.Run) {
+	// Sibling text elements can share the same physical run. Shift each tag
+	// according to its absolute position, rather than shifting the whole run.
+	start := fromFragment.StartPos()
+	for _, run := range r.distinctRuns {
+		if run == fromFragment.Run {
 			continue
 		}
-		followingFragment := frag
-		followingFragment.ShiftAll(deltaLength)
-		modifiedRuns = append(modifiedRuns, followingFragment.Run)
+		for _, pos := range []*Position{&run.OpenTag, &run.CloseTag, &run.Text.OpenTag, &run.Text.CloseTag} {
+			if pos.Start >= start {
+				pos.Start += deltaLength
+				pos.End += deltaLength
+			}
+		}
 	}
 }
 
@@ -236,7 +211,7 @@ func (r *Replacer) getDistinctRuns(placeholder []*Placeholder) []*Run {
 	var seenRuns []int
 	seen := func(runID int) bool {
 		for _, id := range seenRuns {
-			if runId == id {
+			if runID == id {
 				return true
 			}
 		}
